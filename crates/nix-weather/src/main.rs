@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use std::{env, io, net::SocketAddr};
@@ -15,10 +16,12 @@ use itertools::Itertools;
 use net::AddressFamilyFilter;
 
 use crate::nix::get_requisites;
+use crate::status::status_report;
 
 mod cli;
 mod net;
 mod nix;
+mod status;
 
 /// The initial time to wait on http 104, in milliseconds
 const SLIDE: u64 = 100;
@@ -90,6 +93,8 @@ async fn main() -> io::Result<()> {
       .init();
   }
 
+  status::init();
+
   if very_bose {
     log::trace!("More than four -v flags don't increase log level.");
   }
@@ -141,7 +146,10 @@ async fn main() -> io::Result<()> {
 
   let mut caches: Caches = HashSet::new();
 
+  status_report!("working", "Resolving caches");
+
   for cache_url in cache_urls {
+    status_report!("working", "Resolving {cache_url}");
     // FIXME: ewww ewwwwwwwwwwwwww
     let mut cache_url = cache_url
       .strip_prefix("https://")
@@ -172,6 +180,8 @@ async fn main() -> io::Result<()> {
       .build()
       .unwrap();
 
+    status_report!("working", "Querying nix requisites for {host_name}");
+
     let binding = get_requisites(
       &host_name,
       &config_dir,
@@ -191,6 +201,9 @@ async fn main() -> io::Result<()> {
 
     let count = lines.len();
 
+    let done = Arc::new(AtomicUsize::new(0));
+    let last_pct = Arc::new(AtomicU8::new(0));
+
     let tasks = lines
       .into_iter()
       .map(|hash| {
@@ -198,9 +211,24 @@ async fn main() -> io::Result<()> {
         // FIXME: ewww yuck eww
         let domain = cache.domain.clone();
         let ip = cache.ips[0];
+        let done = Arc::clone(&done);
+        let last_pct = Arc::clone(&last_pct);
         tokio::spawn(async move {
           log::trace!("connecting to {domain} {:#?} for {hash}", ip);
-          net::nar_exists(client, &domain, &hash, SLIDE).await
+          let result = net::nar_exists(client, &domain, &hash, SLIDE).await;
+
+          let completed = done.fetch_add(1, Ordering::Relaxed) + 1;
+          let pct = ((completed * 100) / count).min(100) as u8;
+
+          if last_pct.swap(pct, Ordering::Relaxed) < pct {
+            status_report!(
+              "working",
+              progress = pct,
+              "Checking {domain} ({completed}/{count})"
+            );
+          }
+
+          result
         })
       })
       .collect_vec();
@@ -220,7 +248,15 @@ async fn main() -> io::Result<()> {
     let percentage = (sum as f64 / count as f64) * 100.;
 
     println!("Found {sum:#?}/{count} ({percentage:.2}%) in cache");
+
+    status_report!(
+      "working",
+      "Found {sum}/{count} ({percentage:.2}%) in {}",
+      cache.domain
+    );
   }
+
+  status_report!("done", "Checked {} caches", caches.len());
 
   Ok(())
 }

@@ -16,6 +16,7 @@ publish = true
 build = "build.rs"
 
 [dependencies]
+base64 = "0.22"
 clap = { version = "4.5.1", features = ["cargo"] }
 console-subscriber = "0.2.0"
 dns-lookup = "2.0.4"
